@@ -1,4 +1,4 @@
-# Suivi dotation — application Android (v0.1 : écran Distribution)
+# Suivi dotation — application Android (v0.2 : Distribution + Mesures)
 
 Application autonome (aucun compte, aucun serveur, aucune connexion Internet) qui lit le tableur
 `suivi_dotation_eleves_policiers.xlsx` et **écrit directement dans ses cellules** :
@@ -22,29 +22,46 @@ et le transmettre pour correction.
 
 ## 2. Où mettre le tableur sur le téléphone
 
-Où vous voulez dans la mémoire interne ou la carte SD, par exemple `Documents/Dotation/`.
-L'application ne cherche pas le fichier : au premier lancement, **Choisir le tableur** ouvre le sélecteur
-de fichiers Android ; vous sélectionnez le .xlsx une fois, l'application mémorise l'autorisation.
+**Dans le dossier Téléchargements** (`Download`, par exemple `Download/Dotation/suivi_dotation.xlsx`).
+Au premier lancement, **Choisir le tableur** ouvre le sélecteur de fichiers Android directement sur ce dossier ;
+vous sélectionnez le .xlsx une fois, l'application mémorise l'autorisation. Si le fichier est déplacé ou renommé,
+le re-sélectionner.
 
-À éviter : un fichier dans un dossier de synchronisation (Google Drive, OneDrive…) ouvert en « fichier en ligne »,
-et le dossier `Android/data` (inaccessible). Si le fichier est déplacé ou renommé, le re-sélectionner.
+Tout ce que l'application produit est rangé au même endroit (voir §4) : un seul dossier à connaître.
 
-## 3. Utilisation (Distribution)
+## 3. Utilisation
 
-Accueil > Section > élève > cocher les articles remis > saisir le n° de série du gilet
-> vérifier la date > faire signer l'élève au doigt > **Valider la remise**.
+Accueil > Section > choisir le mode **Distribution** ou **Mesures** > toucher un élève.
+Sur une fiche, **glisser le doigt vers la gauche / la droite** (ou les boutons ‹ ›) passe à l'élève suivant / précédent,
+dans le même mode ; les boutons « Distribution » / « Mesures » changent de mode sans quitter l'élève.
+Si des saisies ne sont pas enregistrées, l'application demande confirmation avant de changer de fiche.
 
-Contrôles faits par l'application : n° de série obligatoire pour un gilet, refus d'un n° de série déjà
-attribué (toutes sections), signature obligatoire dès qu'un article est remis.
+**Distribution** : cocher les articles remis > saisir le n° de série du gilet > vérifier la date > faire signer
+l'élève au doigt > **Valider la remise**. Un article déjà perçu peut être « remis à nouveau » (remplacement) :
+la nouvelle date remplace l'ancienne dans le tableur. La zone de signature n'est pas sensible au balayage.
+
+**Mesures** : sexe, ceinturon, gilet (liste limitée aux tailles du sexe choisi), latéralité, et articles déjà détenus
+à l'arrivée (« Déjà équipé ») > **Enregistrer les mesures**.
+
+Contrôles faits par l'application : n° de série obligatoire pour un gilet, refus d'un n° de série déjà attribué
+(toutes sections), gilet cohérent avec le sexe, signature obligatoire dès qu'un article est remis.
 
 ## 4. Ce qui est enregistré, et où
 
 - Dans le tableur : date de chaque article coché ; n° de série (colonne « N° de série du gilet ») ;
-  mention « Signé sur tablette le jj/mm/aaaa » dans la colonne « Signature de l'élève ».
-- Dans le dossier de l'application (`Android/data/fr.dotation.suivi/files/` — visible avec un gestionnaire de fichiers
-  sur la plupart des téléphones, ou en branchant le téléphone au PC) :
-  - `signatures/` : une image PNG par signature ;
-  - `sauvegardes/` : copie du tableur **avant** la première modification de chaque session.
+  mention « Signé sur tablette le jj/mm/aaaa » dans la colonne « Signature de l'élève » : **seule la dernière date
+  de signature est conservée** (elle écrase la précédente) ; chaque article garde sa propre date de perception ;
+  l'historique complet est dans les décharges PDF.
+- **Une décharge PDF par élève et par séance de remise** (date, heure, équipements perçus avec leur désignation et le
+  n° de série du gilet, signature), rangée dans le dossier du jour :
+
+  `Download/Dotation/jj-mm-aaaa/S1_NOM_Prenom_HHMM.pdf`
+
+  (visible dans l'application « Fichiers » du téléphone, ou en branchant le téléphone au PC ; le caractère « / » étant
+  interdit dans un nom de dossier, la date s'écrit avec des tirets). Le chemin exact s'affiche après chaque validation.
+- `Download/Dotation/sauvegardes/avant_AAAA-MM-JJ_HHMMSS.xlsx` : copie du tableur **avant la première modification de la journée**
+  (une sauvegarde par jour de travail).
+- Avant Android 10, ces fichiers sont rangés dans le dossier de l'application (`Android/data/fr.dotation.suivi/files/`).
 
 Au retour sur le PC, ouvrir le tableur : tous les statuts, la synthèse et les commandes sont recalculés
 automatiquement (les valeurs calculées en mémoire sont volontairement retirées par l'application).
@@ -55,8 +72,8 @@ automatiquement (les valeurs calculées en mémoire sont volontairement retirée
   l'application vérifie les en-têtes à l'ouverture et refuse un fichier dont la structure a changé.
 - **Un seul exemplaire à la fois** : pendant que le fichier est sur le téléphone, ne pas le modifier sur le PC
   (sinon l'un des deux jeux de modifications serait perdu).
-- Les signatures PNG sont des données personnelles : le téléphone doit être protégé (verrouillage, chiffrement).
+- Les PDF (nom, équipements, signature) sont des données personnelles : le téléphone doit être protégé (verrouillage, chiffrement).
 
 ## 6. Suite prévue
 
-Écran Mesures (taille, gilet selon le sexe, latéralité, « Déjà équipé »), décharge PDF par élève et par séance.
+Selon les retours du test terrain.

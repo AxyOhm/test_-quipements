@@ -62,6 +62,12 @@ public class Dotation {
 
     public final XlsxBook book;
     public final List<List<Student>> sections = new ArrayList<List<Student>>();
+    /** Listes de choix lues dans l'onglet « Paramètres ». */
+    public final List<String> belts = new ArrayList<String>();
+    public final List<String> gilM = new ArrayList<String>();
+    public final List<String> gilF = new ArrayList<String>();
+    public final List<String> lats = new ArrayList<String>();
+    public final List<String> sexes = new ArrayList<String>();
 
     public Dotation(XlsxBook book) throws Exception {
         this.book = book;
@@ -71,6 +77,7 @@ public class Dotation {
 
     private void checkStructure() throws Exception {
         for (int k = 1; k <= NSEC; k++) {
+            if (!book.hasSheet("Paramètres")) throw new Exception("Onglet « Paramètres » introuvable : ce n'est pas le tableau de suivi de dotation.");
             if (!book.hasSheet("Section " + k)) throw new Exception("Onglet « Section " + k + " » introuvable : ce n'est pas le tableau de suivi de dotation.");
         }
         String[][] expect = {{"B4", "Nom"}, {"D4", "Sexe"}, {"I4", "Gilet pare-balles"}, {"J4", "N° de série du gilet"},
@@ -83,7 +90,20 @@ public class Dotation {
         }
     }
 
+    private void readList(List<String> out, String col, int from, int to) throws Exception {
+        out.clear();
+        for (int r = from; r <= to; r++) {
+            String v = book.get("Paramètres", col + r).text.trim();
+            if (!v.isEmpty()) out.add(v);
+        }
+    }
+
     public void reload() throws Exception {
+        readList(belts, "A", 5, 16);
+        readList(lats, "B", 5, 6);
+        readList(sexes, "C", 5, 6);
+        readList(gilM, "E", 5, 104);
+        readList(gilF, "F", 5, 104);
         sections.clear();
         for (int k = 1; k <= NSEC; k++) {
             String sh = "Section " + k;
@@ -129,6 +149,21 @@ public class Dotation {
         return String.format(java.util.Locale.ROOT, "%02d/%02d/%04d", d.getDayOfMonth(), d.getMonthValue(), d.getYear());
     }
 
+    private static final java.util.regex.Pattern DATE_RE = java.util.regex.Pattern.compile("(\\d{2})/(\\d{2})/(\\d{4})");
+
+    static LocalDate lastSignatureDate(String text) {
+        LocalDate res = null;
+        java.util.regex.Matcher m = DATE_RE.matcher(text == null ? "" : text);
+        while (m.find()) {
+            try {
+                LocalDate d = LocalDate.of(Integer.parseInt(m.group(3)), Integer.parseInt(m.group(2)), Integer.parseInt(m.group(1)));
+                if (res == null || d.isAfter(res)) res = d;
+            } catch (Exception ignored) {
+            }
+        }
+        return res;
+    }
+
     // ------------------------------------------------------------------ règles
 
     /** Vrai si ce n° de série est déjà utilisé par un autre élève (toutes sections). */
@@ -140,6 +175,29 @@ public class Dotation {
             }
         }
         return false;
+    }
+
+    /** Enregistre les mesures d'un élève (sexe, ceinturon, gilet, latéralité, articles « Déjà équipé »). */
+    public void saveMeasures(Student s, String sexe, String taille, String gilet, String lat, boolean[] equipe, boolean flagOn) throws Exception {
+        String sh = "Section " + s.section;
+        int r = s.row;
+        if (!sexe.equals(s.sexe)) { book.setText(sh, COL_SEXE + r, sexe); s.sexe = sexe; }
+        if (!taille.equals(s.taille)) { book.setText(sh, COL_TAILLE + r, taille); s.taille = taille; }
+        if (!gilet.equals(s.gilet)) { book.setText(sh, COL_GILET + r, gilet); s.gilet = gilet; }
+        if (!lat.equals(s.lat)) { book.setText(sh, COL_LAT + r, lat); s.lat = lat; }
+        boolean any = false;
+        for (int i = 0; i < 6; i++) {
+            if (equipe[i] && s.art[i].isEmpty()) {
+                book.setText(sh, DATE_COLS[i] + r, EQUIPE);
+                s.art[i] = EQUIPE;
+            } else if (!equipe[i] && EQUIPE.equals(s.art[i])) {
+                book.setText(sh, DATE_COLS[i] + r, "");
+                s.art[i] = "";
+            }
+            if (EQUIPE.equals(s.art[i])) any = true;
+        }
+        String flag = (flagOn || any) ? "Oui" : "";
+        if (!flag.equals(s.flag)) { book.setText(sh, COL_FLAG + r, flag); s.flag = flag; }
     }
 
     /**
@@ -159,9 +217,12 @@ public class Dotation {
             s.serie = serial;
         }
         if (signed) {
-            String old = book.get(sh, COL_SIGN + s.row).text.trim();
-            String note = "Signé sur tablette le " + formatDate(date);
-            book.setText(sh, COL_SIGN + s.row, old.isEmpty() ? note : old + " ; " + note);
+            // La colonne « Signature de l'élève » ne garde que la DERNIÈRE date de signature (elle écrase la précédente).
+            // L'historique complet est dans les décharges PDF.
+            LocalDate last = lastSignatureDate(book.get(sh, COL_SIGN + s.row).text);
+            if (last == null || !date.isBefore(last)) {
+                book.setText(sh, COL_SIGN + s.row, "Signé sur tablette le " + formatDate(date));
+            }
         }
     }
 }

@@ -4,25 +4,36 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.ProgressDialog;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.DatePicker;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -34,6 +45,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.text.Normalizer;
 import java.text.SimpleDateFormat;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -43,24 +55,43 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK = 1;
+    private static final int S_HOME = 0, S_LIST = 1, S_DIST = 2, S_MEAS = 3;
+    private static final String XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    private interface Setter {
+        void set(String v);
+    }
 
     private SharedPreferences prefs;
     private Uri fileUri;
     private XlsxBook book;
     private Dotation dot;
-    private boolean backedUp = false;
     private String status = "";
 
-    private int screen = 0; // 0 accueil, 1 liste d'une section, 2 fiche élève
+    private int screen = S_HOME;
+    private int mode = 0;                       // 0 = distribution, 1 = mesures
     private int curSection = 1;
+    private List<Dotation.Student> navList = new ArrayList<Dotation.Student>();
+    private int navIndex = 0;
     private Dotation.Student curStudent;
 
-    // état de la fiche élève
+    // fiche distribution
     private boolean[] checked = new boolean[6];
     private LocalDate pickedDate = LocalDate.now();
     private EditText serialEt;
     private SignatureView sigView;
     private Button dateBtn;
+
+    // fiche mesures
+    private String mSexe = "", mTaille = "", mGilet = "", mLat = "";
+    private boolean[] mEquipe = new boolean[6];
+    private boolean mFlag = false;
+    private Button bSexe, bTaille, bGilet, bLat;
+
+    // balayage (swipe)
+    private float downX, downY;
+    private long downT;
+    private boolean tracking = false, downOnSig = false;
 
     // ------------------------------------------------------------------ cycle de vie
 
@@ -76,8 +107,13 @@ public class MainActivity extends Activity {
 
     @Override
     public void onBackPressed() {
-        if (screen == 2) showList(curSection);
-        else if (screen == 1) showHome();
+        if (screen == S_DIST || screen == S_MEAS) guard(new Runnable() {
+            @Override
+            public void run() {
+                showList(curSection);
+            }
+        });
+        else if (screen == S_LIST) showHome();
         else super.onBackPressed();
     }
 
@@ -96,6 +132,47 @@ public class MainActivity extends Activity {
             prefs.edit().putString("uri", uri.toString()).apply();
             loadFile();
         }
+    }
+
+    /** Détecte un balayage horizontal sur les fiches élève : gauche = élève suivant, droite = précédent. */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        if (screen == S_DIST || screen == S_MEAS) {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = ev.getRawX();
+                    downY = ev.getRawY();
+                    downT = ev.getEventTime();
+                    tracking = true;
+                    downOnSig = false;
+                    if (screen == S_DIST && sigView != null) {
+                        Rect r = new Rect();
+                        if (sigView.getGlobalVisibleRect(r) && r.contains((int) downX, (int) downY)) downOnSig = true;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (tracking && !downOnSig) {
+                        float dx = ev.getRawX() - downX, dy = ev.getRawY() - downY;
+                        if (Math.abs(dx) > dp(110) && Math.abs(dx) > 2 * Math.abs(dy) && ev.getEventTime() - downT < 900) {
+                            final int target = dx < 0 ? navIndex + 1 : navIndex - 1;
+                            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    navTo(target);
+                                }
+                            });
+                        }
+                    }
+                    tracking = false;
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    tracking = false;
+                    break;
+                default:
+                    break;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     // ------------------------------------------------------------------ utilitaires UI
@@ -161,16 +238,34 @@ public class MainActivity extends Activity {
         return uri.getLastPathSegment();
     }
 
-    // ------------------------------------------------------------------ chargement / écriture du fichier
+    /** Liste de choix ; la première entrée permet d'effacer la valeur. */
+    private void choose(String title, final List<String> options, final Setter setter) {
+        final String[] items = new String[options.size() + 1];
+        items[0] = "— effacer —";
+        for (int i = 0; i < options.size(); i++) items[i + 1] = options.get(i);
+        new AlertDialog.Builder(this).setTitle(title).setItems(items, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface d, int which) {
+                setter.set(which == 0 ? "" : options.get(which - 1));
+            }
+        }).show();
+    }
+
+    // ------------------------------------------------------------------ fichier : chargement / écriture
 
     private void pickFile() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType("*/*");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"});
+        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{XLSX_MIME, "application/octet-stream"});
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            // Le sélecteur s'ouvre directement dans le dossier Téléchargements (Download).
+            i.putExtra(DocumentsContract.EXTRA_INITIAL_URI,
+                DocumentsContract.buildDocumentUri("com.android.providers.downloads.documents", "downloads"));
+        } catch (Exception ignored) {
+        }
         startActivityForResult(i, REQ_PICK);
     }
 
@@ -178,7 +273,7 @@ public class MainActivity extends Activity {
         status = "Chargement du tableur…";
         dot = null;
         book = null;
-        if (screen == 0) showHome();
+        if (screen == S_HOME) showHome();
         final Uri uri = fileUri;
         new Thread(new Runnable() {
             @Override
@@ -197,7 +292,6 @@ public class MainActivity extends Activity {
                         public void run() {
                             book = b;
                             dot = d;
-                            backedUp = false;
                             status = "";
                             showHome();
                         }
@@ -207,6 +301,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             status = "Échec du chargement.";
+                            screen = S_HOME;
                             showHome();
                             alert("Impossible d'ouvrir le tableur", String.valueOf(e.getMessage()));
                         }
@@ -221,18 +316,21 @@ public class MainActivity extends Activity {
         return d != null ? d : getFilesDir();
     }
 
-    private void backupOnce() throws Exception {
-        if (backedUp) return;
-        File dir = new File(baseDir(), "sauvegardes");
-        dir.mkdirs();
-        String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.FRANCE).format(new Date());
-        FileOutputStream fo = new FileOutputStream(new File(dir, "avant_" + stamp + ".xlsx"));
+    /**
+     * Sauvegarde du tableur AVANT la première modification de la journée :
+     * Download/Dotation/sauvegardes/avant_AAAA-MM-JJ_HHMMSS.xlsx. Retourne un avertissement éventuel.
+     */
+    private String backupOncePerDay() {
+        String key = LocalDate.now() + "|" + fileUri;
+        if (key.equals(prefs.getString("lastBackup", ""))) return "";
         try {
-            fo.write(book.originalBytes());
-        } finally {
-            fo.close();
+            String stamp = new SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.FRANCE).format(new Date());
+            saveToDownloads(book.originalBytes(), "sauvegardes", "avant_" + stamp + ".xlsx", XLSX_MIME);
+            prefs.edit().putString("lastBackup", key).apply();
+            return "";
+        } catch (Exception e) {
+            return "\nATTENTION : la sauvegarde du tableur n'a pas pu être faite (" + e.getMessage() + ").";
         }
-        backedUp = true;
     }
 
     private void writeToUri(byte[] data) throws Exception {
@@ -255,24 +353,209 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void saveSignature(Dotation.Student s, LocalDate date, Bitmap bmp) throws Exception {
-        File dir = new File(baseDir(), "signatures");
-        dir.mkdirs();
-        String stamp = new SimpleDateFormat("HHmmss", Locale.FRANCE).format(new Date());
-        String name = ("S" + s.section + "_" + s.nom + "_" + s.prenom + "_" + date + "_" + stamp + ".png")
-            .replaceAll("[^A-Za-z0-9_.-]", "_");
-        FileOutputStream fo = new FileOutputStream(new File(dir, name));
-        try {
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, fo);
-        } finally {
-            fo.close();
+    private static String ascii(String t) {
+        String n = Normalizer.normalize(t, Normalizer.Form.NFD).replaceAll("\\p{M}", "");
+        return n.replaceAll("[^A-Za-z0-9_.-]", "_");
+    }
+
+    /** Dossier du jour : jj-mm-aaaa (le caractère « / » est interdit dans un nom de dossier). */
+    private static String folderName(LocalDate d) {
+        return Dotation.formatDate(d).replace('/', '-');
+    }
+
+    /**
+     * Écrit un fichier dans Download/Dotation/<sousDossier>/ (dossier Téléchargements du téléphone).
+     * Retourne le chemin lisible. Avant Android 10 : dossier de l'application.
+     */
+    private String saveToDownloads(byte[] data, String sub, String fileName, String mime) throws Exception {
+        if (Build.VERSION.SDK_INT >= 29) {
+            String rel = "Download/Dotation/" + sub;
+            ContentValues v = new ContentValues();
+            v.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+            v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+            v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+            v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            Uri col = MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            Uri uri = getContentResolver().insert(col, v);
+            if (uri == null) throw new Exception("Création du fichier impossible.");
+            OutputStream os = getContentResolver().openOutputStream(uri);
+            if (os == null) throw new Exception("Écriture du fichier impossible.");
+            try {
+                os.write(data);
+                os.flush();
+            } finally {
+                os.close();
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return rel + "/" + fileName;
+        } else {
+            File dir = new File(baseDir(), sub);
+            dir.mkdirs();
+            FileOutputStream fo = new FileOutputStream(new File(dir, fileName));
+            try {
+                fo.write(data);
+            } finally {
+                fo.close();
+            }
+            return dir.getAbsolutePath() + "/" + fileName;
         }
     }
 
-    // ------------------------------------------------------------------ écran 0 : accueil
+    // ------------------------------------------------------------------ navigation entre élèves
+
+    private boolean hasPending() {
+        if (curStudent == null) return false;
+        if (screen == S_DIST) {
+            for (boolean c : checked) if (c) return true;
+            if (sigView != null && !sigView.isEmpty()) return true;
+            if (serialEt != null && !serialEt.getText().toString().trim().equals(curStudent.serie)) return true;
+            return false;
+        }
+        if (screen == S_MEAS) {
+            Dotation.Student s = curStudent;
+            if (!mSexe.equals(s.sexe) || !mTaille.equals(s.taille) || !mGilet.equals(s.gilet) || !mLat.equals(s.lat)) return true;
+            for (int i = 0; i < 6; i++) if (mEquipe[i] != Dotation.EQUIPE.equals(s.art[i])) return true;
+            return false;
+        }
+        return false;
+    }
+
+    /** Exécute l'action, après confirmation si des saisies ne sont pas enregistrées. */
+    private void guard(final Runnable action) {
+        if (!hasPending()) {
+            action.run();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Saisies non enregistrées")
+            .setMessage("Les saisies de cette fiche seront perdues. Continuer ?")
+            .setPositiveButton("Continuer", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface d, int w) {
+                    action.run();
+                }
+            }).setNegativeButton("Rester", null).show();
+    }
+
+    private void navTo(final int target) {
+        if (target < 0) {
+            toast("Premier élève de la liste.");
+            return;
+        }
+        if (target >= navList.size()) {
+            toast("Dernier élève de la liste.");
+            return;
+        }
+        guard(new Runnable() {
+            @Override
+            public void run() {
+                navIndex = target;
+                showStudent();
+            }
+        });
+    }
+
+    private void openStudent(List<Dotation.Student> list, int idx) {
+        navList = new ArrayList<Dotation.Student>(list);
+        navIndex = idx;
+        showStudent();
+    }
+
+    private void showStudent() {
+        curStudent = navList.get(navIndex);
+        if (mode == 0) showDetail(curStudent);
+        else showMeasures(curStudent);
+    }
+
+    /** Barre commune aux fiches : retour, élève précédent / suivant, choix Distribution / Mesures. */
+    private LinearLayout studentBar() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        Button back = button("← Liste", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                guard(new Runnable() {
+                    @Override
+                    public void run() {
+                        showList(curSection);
+                    }
+                });
+            }
+        });
+        Button prev = button("‹", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                navTo(navIndex - 1);
+            }
+        });
+        Button next = button("›", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                navTo(navIndex + 1);
+            }
+        });
+        TextView pos = text((navIndex + 1) + " / " + navList.size(), 15, true);
+        pos.setGravity(android.view.Gravity.CENTER);
+        row.addView(back, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+        row.addView(prev, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(pos, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(next, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        col.addView(row);
+
+        col.addView(modeToggle(new Runnable() {
+            @Override
+            public void run() {
+                showStudent();
+            }
+        }, true));
+        TextView tip = text("Glisser vers la gauche / la droite : élève suivant / précédent", 11, false);
+        tip.setTextColor(0xFF777777);
+        col.addView(tip);
+        return col;
+    }
+
+    /** Deux boutons « Distribution » / « Mesures » ; le mode actif est mis en évidence. */
+    private LinearLayout modeToggle(final Runnable afterChange, final boolean useGuard) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        String[] names = {"Distribution", "Mesures"};
+        for (int m = 0; m < 2; m++) {
+            final int mm = m;
+            Button b = button(names[m], new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (mode == mm) return;
+                    Runnable go = new Runnable() {
+                        @Override
+                        public void run() {
+                            mode = mm;
+                            afterChange.run();
+                        }
+                    };
+                    if (useGuard) guard(go);
+                    else go.run();
+                }
+            });
+            if (mode == m) {
+                b.setTypeface(Typeface.DEFAULT_BOLD);
+                b.setBackgroundColor(0xFF000000);
+                b.setTextColor(Color.WHITE);
+            }
+            row.addView(b, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        return row;
+    }
+
+    // ------------------------------------------------------------------ écran : accueil
 
     private void showHome() {
-        screen = 0;
+        screen = S_HOME;
+        curStudent = null;
         LinearLayout root = vbox();
         root.addView(text("Suivi de dotation", 24, true));
         root.addView(text("Élèves policiers", 15, false));
@@ -296,6 +579,9 @@ public class MainActivity extends Activity {
         root.addView(pick);
 
         if (dot != null) {
+            TextView hint = text("Décharges PDF : Download/Dotation/jj-mm-aaaa/  —  sauvegardes : Download/Dotation/sauvegardes/", 12, false);
+            margin(hint, 6);
+            root.addView(hint);
             Button reload = button("Recharger le tableur", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -328,15 +614,16 @@ public class MainActivity extends Activity {
         setContentView(sv);
     }
 
-    // ------------------------------------------------------------------ écran 1 : liste d'une section
+    // ------------------------------------------------------------------ écran : liste d'une section
 
     private void showList(int sec) {
-        screen = 1;
+        screen = S_LIST;
         curSection = sec;
+        curStudent = null;
         final List<Dotation.Student> all = dot.sections.get(sec - 1);
         final List<Dotation.Student> shown = new ArrayList<Dotation.Student>(all);
 
-        LinearLayout root = vbox();
+        final LinearLayout root = vbox();
         root.addView(button("← Sections", new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -346,6 +633,13 @@ public class MainActivity extends Activity {
         TextView title = text("Section " + sec, 22, true);
         margin(title, 6);
         root.addView(title);
+        root.addView(text("Toucher un élève pour ouvrir sa fiche :", 13, false));
+        root.addView(modeToggle(new Runnable() {
+            @Override
+            public void run() {
+                showList(curSection);
+            }
+        }, false));
         final EditText search = new EditText(this);
         search.setHint("Rechercher un élève");
         search.setSingleLine(true);
@@ -377,16 +671,17 @@ public class MainActivity extends Activity {
                 int cov = s.covered();
                 row.setBackgroundColor(cov == 6 ? 0xFFDFF5E1 : (cov == 0 ? Color.WHITE : 0xFFFFF0E0));
                 row.addView(text(s.label(), 17, true));
-                String st = cov == 6 ? "Dotation complète" : cov + "/6 — manque : " + s.missing();
+                String meas = (s.taille.isEmpty() || s.gilet.isEmpty() || s.lat.isEmpty() || s.sexe.isEmpty()) ? "mesures à prendre — " : "";
+                String st = cov == 6 ? "Dotation complète" : meas + cov + "/6 — manque : " + s.missing();
                 row.addView(text(st, 13, false));
                 return row;
             }
         };
         lv.setAdapter(adapter);
-        lv.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
+        lv.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
-            public void onItemClick(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                showDetail(shown.get(pos));
+            public void onItemClick(AdapterView<?> p, View v, int pos, long id) {
+                openStudent(shown, pos);
             }
         });
         search.addTextChangedListener(new TextWatcher() {
@@ -410,21 +705,15 @@ public class MainActivity extends Activity {
         setContentView(root);
     }
 
-    // ------------------------------------------------------------------ écran 2 : fiche élève / remise
+    // ------------------------------------------------------------------ écran : distribution
 
     private void showDetail(final Dotation.Student s) {
-        screen = 2;
-        curStudent = s;
+        screen = S_DIST;
         checked = new boolean[6];
         pickedDate = LocalDate.now();
 
         LinearLayout root = vbox();
-        root.addView(button("← Liste", new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                showList(curSection);
-            }
-        }));
+        root.addView(studentBar());
         TextView name = text(s.label(), 24, true);
         margin(name, 6);
         root.addView(name);
@@ -435,22 +724,33 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 6; i++) {
             final int idx = i;
             if (!s.art[i].isEmpty()) {
-                String t = Dotation.ARTICLES[i] + "\n" + (s.art[i].equals(Dotation.EQUIPE) ? "Déjà équipé" : "Perçu le " + s.art[i]);
+                boolean eq = s.art[i].equals(Dotation.EQUIPE);
+                String t = Dotation.ARTICLES[i] + "\n" + (eq ? "Déjà équipé" : "Perçu le " + s.art[i]);
                 if (i == 0 && !s.gilet.isEmpty()) t += "\n" + s.gilet;
                 TextView tv = text("✔  " + t, 15, false);
-                tv.setBackgroundColor(s.art[i].equals(Dotation.EQUIPE) ? 0xFFDDEBF7 : 0xFFDFF5E1);
+                tv.setBackgroundColor(eq ? 0xFFDDEBF7 : 0xFFDFF5E1);
                 tv.setPadding(dp(10), dp(8), dp(10), dp(8));
                 margin(tv, 8);
                 root.addView(tv);
+                CheckBox again = new CheckBox(this);
+                again.setText("Remettre à nouveau (remplace : " + s.art[i] + ")");
+                again.setTextSize(13);
+                again.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean on) {
+                        checked[idx] = on;
+                    }
+                });
+                root.addView(again);
             } else {
                 CheckBox cb = new CheckBox(this);
                 cb.setText(Dotation.ARTICLES[i] + "\n" + s.reference(i));
                 cb.setTextSize(16);
                 cb.setBackgroundColor(0xFFFFF0E0);
                 cb.setPadding(dp(8), dp(8), dp(8), dp(8));
-                cb.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+                cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                     @Override
-                    public void onCheckedChanged(android.widget.CompoundButton b, boolean on) {
+                    public void onCheckedChanged(CompoundButton b, boolean on) {
                         checked[idx] = on;
                     }
                 });
@@ -474,7 +774,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) {
                 new DatePickerDialog(MainActivity.this, new DatePickerDialog.OnDateSetListener() {
                     @Override
-                    public void onDateSet(android.widget.DatePicker p, int y, int m, int d) {
+                    public void onDateSet(DatePicker p, int y, int m, int d) {
                         pickedDate = LocalDate.of(y, m + 1, d);
                         dateBtn.setText(Dotation.formatDate(pickedDate));
                     }
@@ -546,18 +846,205 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    if (bmp != null) saveSignature(s, date, bmp);
-                    backupOnce();
+                    String msg = "Remise enregistrée." + backupOncePerDay();
                     dot.deliver(s, chk, date, ser, doSign);
                     byte[] out = book.save();
                     writeToUri(out);
                     verifyWritten();
+                    if (bmp != null) {
+                        try {
+                            String time = new SimpleDateFormat("HH:mm", Locale.FRANCE).format(new Date());
+                            String hm = new SimpleDateFormat("HHmm", Locale.FRANCE).format(new Date());
+                            byte[] pdf = PdfRecap.build(s, chk, date, time, bmp);
+                            String fname = ascii("S" + s.section + "_" + s.nom + "_" + s.prenom + "_" + hm) + ".pdf";
+                            msg += "\nPDF : " + saveToDownloads(pdf, folderName(date), fname, "application/pdf");
+                        } catch (Exception pe) {
+                            msg += "\nATTENTION : le PDF n'a pas pu être créé (" + pe.getMessage() + "). Le tableur, lui, est à jour.";
+                        }
+                    }
+                    final String fmsg = msg;
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
                             pd.dismiss();
-                            toast("Remise enregistrée.");
-                            showList(curSection);
+                            toast(fmsg);
+                            showStudent();   // rafraîchit la fiche (articles perçus, signature vierge)
+                        }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            pd.dismiss();
+                            alert("Échec de l'enregistrement", String.valueOf(e.getMessage())
+                                + "\n\nLe tableur va être rechargé depuis le fichier.");
+                            loadFile();
+                        }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    // ------------------------------------------------------------------ écran : prise de mesures
+
+    private void refreshMeasureButtons() {
+        bSexe.setText("Sexe : " + (mSexe.isEmpty() ? "— à choisir —" : mSexe));
+        bTaille.setText("Ceinturon : " + (mTaille.isEmpty() ? "— à choisir —" : mTaille));
+        bGilet.setText("Gilet : " + (mGilet.isEmpty() ? "— à choisir —" : mGilet));
+        bLat.setText("Latéralité : " + (mLat.isEmpty() ? "— à choisir —" : mLat));
+    }
+
+    private void showMeasures(final Dotation.Student s) {
+        screen = S_MEAS;
+        mSexe = s.sexe;
+        mTaille = s.taille;
+        mGilet = s.gilet;
+        mLat = s.lat;
+        mFlag = s.flag.equalsIgnoreCase("Oui");
+        for (int i = 0; i < 6; i++) mEquipe[i] = Dotation.EQUIPE.equals(s.art[i]);
+
+        LinearLayout root = vbox();
+        root.addView(studentBar());
+        TextView name = text(s.label(), 24, true);
+        margin(name, 6);
+        root.addView(name);
+        root.addView(text("Section " + s.section + "  —  prise de mesures", 14, false));
+
+        bSexe = button("", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                choose("Sexe", dot.sexes, new Setter() {
+                    @Override
+                    public void set(String val) {
+                        mSexe = val;
+                        // le gilet doit correspondre au sexe : on l'efface s'il n'est plus dans la liste
+                        List<String> allowed = mSexe.equals("Femme") ? dot.gilF : (mSexe.equals("Homme") ? dot.gilM : null);
+                        if (allowed != null && !mGilet.isEmpty() && !allowed.contains(mGilet)) {
+                            mGilet = "";
+                            toast("Gilet effacé : à choisir de nouveau pour ce sexe.");
+                        }
+                        refreshMeasureButtons();
+                    }
+                });
+            }
+        });
+        bTaille = button("", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                choose("Ceinturon", dot.belts, new Setter() {
+                    @Override
+                    public void set(String val) {
+                        mTaille = val;
+                        refreshMeasureButtons();
+                    }
+                });
+            }
+        });
+        bGilet = button("", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (mSexe.isEmpty()) {
+                    toast("Choisir d'abord le sexe : la liste des gilets en dépend.");
+                    return;
+                }
+                choose("Gilet pare-balles (" + mSexe + ")", mSexe.equals("Femme") ? dot.gilF : dot.gilM, new Setter() {
+                    @Override
+                    public void set(String val) {
+                        mGilet = val;
+                        refreshMeasureButtons();
+                    }
+                });
+            }
+        });
+        bLat = button("", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                choose("Latéralité", dot.lats, new Setter() {
+                    @Override
+                    public void set(String val) {
+                        mLat = val;
+                        refreshMeasureButtons();
+                    }
+                });
+            }
+        });
+        for (Button b : new Button[]{bSexe, bTaille, bGilet, bLat}) {
+            b.setGravity(android.view.Gravity.START | android.view.Gravity.CENTER_VERTICAL);
+            margin(b, 8);
+            root.addView(b);
+        }
+        refreshMeasureButtons();
+
+        TextView eqt = text("Équipements déjà détenus à l'arrivée", 16, true);
+        margin(eqt, 18);
+        root.addView(eqt);
+        root.addView(text("(ancien policier adjoint, réserviste, gendarme auxiliaire…) : cocher les articles que l'élève possède déjà.", 12, false));
+        for (int i = 0; i < 6; i++) {
+            final int idx = i;
+            CheckBox cb = new CheckBox(this);
+            cb.setText(Dotation.ARTICLES[i]);
+            cb.setTextSize(15);
+            boolean received = !s.art[i].isEmpty() && !s.art[i].equals(Dotation.EQUIPE);
+            if (received) {
+                cb.setText(Dotation.ARTICLES[i] + "  (perçu le " + s.art[i] + ")");
+                cb.setEnabled(false);
+            } else {
+                cb.setChecked(mEquipe[i]);
+                cb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                    @Override
+                    public void onCheckedChanged(CompoundButton b, boolean on) {
+                        mEquipe[idx] = on;
+                    }
+                });
+            }
+            root.addView(cb);
+        }
+        Button save = button("ENREGISTRER LES MESURES", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                saveMeasures();
+            }
+        });
+        save.setTypeface(Typeface.DEFAULT_BOLD);
+        margin(save, 18);
+        root.addView(save);
+
+        ScrollView sv = new ScrollView(this);
+        sv.addView(root);
+        setContentView(sv);
+    }
+
+    private void saveMeasures() {
+        final Dotation.Student s = curStudent;
+        if (!hasPending()) {
+            toast("Aucune modification à enregistrer.");
+            return;
+        }
+        if (mSexe.equals("Femme") && mGilet.contains("MASC") || mSexe.equals("Homme") && mGilet.contains("MININ")) {
+            alert("Gilet non conforme au sexe", "Le gilet choisi ne correspond pas au sexe de l'élève.");
+            return;
+        }
+        final String sexe = mSexe, taille = mTaille, gilet = mGilet, lat = mLat;
+        final boolean[] eq = mEquipe.clone();
+        final boolean flag = mFlag;
+        final ProgressDialog pd = ProgressDialog.show(this, "", "Enregistrement dans le tableur…", true, false);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String msg = "Mesures enregistrées." + backupOncePerDay();
+                    dot.saveMeasures(s, sexe, taille, gilet, lat, eq, flag);
+                    byte[] out = book.save();
+                    writeToUri(out);
+                    verifyWritten();
+                    final String fmsg = msg;
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            pd.dismiss();
+                            toast(fmsg);
+                            showStudent();
                         }
                     });
                 } catch (final Exception e) {
