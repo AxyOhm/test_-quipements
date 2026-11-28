@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
 import android.app.ProgressDialog;
+import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -54,7 +55,7 @@ import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
-    private static final int REQ_PICK = 1;
+    private static final int REQ_PICK = 1, REQ_TREE = 2;
     private static final int S_HOME = 0, S_LIST = 1, S_DIST = 2, S_MEAS = 3;
     private static final String XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
@@ -64,6 +65,7 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private Uri fileUri;
+    private Uri workTree;          // dossier de travail choisi (clé USB…) ; null = Téléchargements
     private XlsxBook book;
     private Dotation dot;
     private String status = "";
@@ -101,6 +103,9 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("dotation", Context.MODE_PRIVATE);
         String s = prefs.getString("uri", null);
         if (s != null) fileUri = Uri.parse(s);
+        mode = prefs.getInt("mode", 1);   // par défaut : Mesures (ordre chronologique)
+        String wt = prefs.getString("workTree", null);
+        if (wt != null) workTree = Uri.parse(wt);
         showHome();
         if (fileUri != null) loadFile();
     }
@@ -120,6 +125,19 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        if (req == REQ_TREE && res == RESULT_OK && data != null && data.getData() != null) {
+            Uri tree = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            } catch (Exception e) {
+                alert("Attention", "Droit d'accès permanent non accordé : le dossier devra être re-sélectionné à chaque lancement.");
+            }
+            workTree = tree;
+            prefs.edit().putString("workTree", tree.toString()).apply();
+            if (screen == S_HOME) showHome();
+            return;
+        }
         if (req == REQ_PICK && res == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
             try {
@@ -132,6 +150,71 @@ public class MainActivity extends Activity {
             prefs.edit().putString("uri", uri.toString()).apply();
             loadFile();
         }
+    }
+
+    private void pickWorkFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        startActivityForResult(i, REQ_TREE);
+    }
+
+    /** Liste les tableurs .xlsx du dossier de travail (racine et sous-dossiers directs) et en ouvre un. */
+    private void openFromWorkFolder() {
+        final Uri tree = workTree;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    ContentResolver cr = getContentResolver();
+                    final List<String> names = new ArrayList<String>();
+                    final List<Uri> uris = new ArrayList<Uri>();
+                    Uri root = TreeFiles.root(tree);
+                    for (TreeFiles.Entry e : TreeFiles.list(cr, tree, root)) {
+                        if (e.isDir()) {
+                            if (e.name.equalsIgnoreCase("sauvegardes")) continue;
+                            try {
+                                for (TreeFiles.Entry f : TreeFiles.list(cr, tree, e.uri)) {
+                                    if (!f.isDir() && f.name.toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
+                                        names.add(e.name + "/" + f.name);
+                                        uris.add(f.uri);
+                                    }
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        } else if (e.name.toLowerCase(Locale.ROOT).endsWith(".xlsx")) {
+                            names.add(e.name);
+                            uris.add(e.uri);
+                        }
+                    }
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (names.isEmpty()) {
+                                alert("Aucun tableur trouvé", "Aucun fichier .xlsx dans le dossier de travail. Copier le tableur dans ce dossier (depuis le PC), puis réessayer.");
+                                return;
+                            }
+                            new AlertDialog.Builder(MainActivity.this).setTitle("Tableur à ouvrir")
+                                .setItems(names.toArray(new String[0]), new DialogInterface.OnClickListener() {
+                                    @Override
+                                    public void onClick(DialogInterface d, int which) {
+                                        fileUri = uris.get(which);
+                                        prefs.edit().putString("uri", fileUri.toString()).apply();
+                                        loadFile();
+                                    }
+                                }).show();
+                        }
+                    });
+                } catch (final Exception e) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            alert("Dossier de travail inaccessible", String.valueOf(e.getMessage()) + "\n\nClé USB branchée ?");
+                        }
+                    });
+                }
+            }
+        }).start();
     }
 
     /** Détecte un balayage horizontal sur les fiches élève : gauche = élève suivant, droite = précédent. */
@@ -325,7 +408,7 @@ public class MainActivity extends Activity {
         if (key.equals(prefs.getString("lastBackup", ""))) return "";
         try {
             String stamp = new SimpleDateFormat("yyyy-MM-dd_HHmmss", Locale.FRANCE).format(new Date());
-            saveToDownloads(book.originalBytes(), "sauvegardes", "avant_" + stamp + ".xlsx", XLSX_MIME);
+            saveOutput(book.originalBytes(), "sauvegardes", "avant_" + stamp + ".xlsx", XLSX_MIME);
             prefs.edit().putString("lastBackup", key).apply();
             return "";
         } catch (Exception e) {
@@ -401,6 +484,33 @@ public class MainActivity extends Activity {
             }
             return dir.getAbsolutePath() + "/" + fileName;
         }
+    }
+
+    /**
+     * Range une sortie (sauvegarde, PDF) dans le dossier de travail choisi (clé USB…) s'il y en a un,
+     * sinon dans Download/Dotation. Si le dossier de travail est indisponible (clé retirée), repli sur Téléchargements.
+     */
+    private String saveOutput(byte[] data, String sub, String fileName, String mime) throws Exception {
+        if (workTree != null) {
+            try {
+                ContentResolver cr = getContentResolver();
+                Uri dir = TreeFiles.ensureDir(cr, workTree, sub);
+                Uri f = TreeFiles.createFile(cr, dir, mime, fileName);
+                OutputStream os = cr.openOutputStream(f);
+                if (os == null) throw new Exception("Écriture impossible.");
+                try {
+                    os.write(data);
+                    os.flush();
+                } finally {
+                    os.close();
+                }
+                return TreeFiles.displayName(cr, workTree) + "/" + sub + "/" + fileName;
+            } catch (Exception e) {
+                return saveToDownloads(data, sub, fileName, mime)
+                    + "  [dossier de travail indisponible : " + e.getMessage() + " — enregistré dans Téléchargements]";
+            }
+        }
+        return saveToDownloads(data, sub, fileName, mime);
     }
 
     // ------------------------------------------------------------------ navigation entre élèves
@@ -523,9 +633,10 @@ public class MainActivity extends Activity {
     private LinearLayout modeToggle(final Runnable afterChange, final boolean useGuard) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
-        String[] names = {"Distribution", "Mesures"};
+        // Ordre chronologique : Mesures (à gauche) puis Distribution (à droite)
+        String[] names = {"Mesures", "Distribution"};
         for (int m = 0; m < 2; m++) {
-            final int mm = m;
+            final int mm = (m == 0) ? 1 : 0;      // 1 = mesures, 0 = distribution
             Button b = button(names[m], new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -534,6 +645,7 @@ public class MainActivity extends Activity {
                         @Override
                         public void run() {
                             mode = mm;
+                            prefs.edit().putInt("mode", mm).apply();   // le dernier mode utilisé est mémorisé
                             afterChange.run();
                         }
                     };
@@ -541,7 +653,7 @@ public class MainActivity extends Activity {
                     else go.run();
                 }
             });
-            if (mode == m) {
+            if (mode == mm) {
                 b.setTypeface(Typeface.DEFAULT_BOLD);
                 b.setBackgroundColor(0xFF000000);
                 b.setTextColor(Color.WHITE);
@@ -578,10 +690,43 @@ public class MainActivity extends Activity {
         margin(pick, 10);
         root.addView(pick);
 
+        TextView wt = text("Emplacement des PDF et sauvegardes", 16, true);
+        margin(wt, 18);
+        root.addView(wt);
+        String where = workTree == null ? "Téléchargements : Download/Dotation/"
+            : "Dossier choisi : " + TreeFiles.displayName(getContentResolver(), workTree) + "  (PDF dans jj-mm-aaaa/, copies dans sauvegardes/)";
+        root.addView(text(where, 13, false));
+        Button chooseW = button(workTree == null ? "Choisir un dossier de travail (clé USB, carte SD…)" : "Changer de dossier de travail",
+            new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    pickWorkFolder();
+                }
+            });
+        margin(chooseW, 6);
+        root.addView(chooseW);
+        if (workTree != null) {
+            Button openW = button("Ouvrir un tableur du dossier de travail", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    openFromWorkFolder();
+                }
+            });
+            margin(openW, 4);
+            root.addView(openW);
+            Button backD = button("Revenir à Téléchargements", new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    workTree = null;
+                    prefs.edit().remove("workTree").apply();
+                    showHome();
+                }
+            });
+            margin(backD, 4);
+            root.addView(backD);
+        }
+
         if (dot != null) {
-            TextView hint = text("Décharges PDF : Download/Dotation/jj-mm-aaaa/  —  sauvegardes : Download/Dotation/sauvegardes/", 12, false);
-            margin(hint, 6);
-            root.addView(hint);
             Button reload = button("Recharger le tableur", new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
@@ -857,7 +1002,7 @@ public class MainActivity extends Activity {
                             String hm = new SimpleDateFormat("HHmm", Locale.FRANCE).format(new Date());
                             byte[] pdf = PdfRecap.build(s, chk, date, time, bmp);
                             String fname = ascii("S" + s.section + "_" + s.nom + "_" + s.prenom + "_" + hm) + ".pdf";
-                            msg += "\nPDF : " + saveToDownloads(pdf, folderName(date), fname, "application/pdf");
+                            msg += "\nPDF : " + saveOutput(pdf, folderName(date), fname, "application/pdf");
                         } catch (Exception pe) {
                             msg += "\nATTENTION : le PDF n'a pas pu être créé (" + pe.getMessage() + "). Le tableur, lui, est à jour.";
                         }

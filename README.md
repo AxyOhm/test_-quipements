@@ -1,4 +1,4 @@
-# Suivi dotation — application Android (v0.2 : Distribution + Mesures)
+# Suivi dotation — application Android (v0.3 : Distribution + Mesures + clé USB)
 
 Application autonome (aucun compte, aucun serveur, aucune connexion Internet) qui lit le tableur
 `suivi_dotation_eleves_policiers.xlsx` et **écrit directement dans ses cellules** :
@@ -31,9 +31,9 @@ Tout ce que l'application produit est rangé au même endroit (voir §4) : un se
 
 ## 3. Utilisation
 
-Accueil > Section > choisir le mode **Distribution** ou **Mesures** > toucher un élève.
+Accueil > Section > choisir le mode **Mesures** (à gauche) ou **Distribution** (à droite) ; le dernier mode utilisé est mémorisé > toucher un élève.
 Sur une fiche, **glisser le doigt vers la gauche / la droite** (ou les boutons ‹ ›) passe à l'élève suivant / précédent,
-dans le même mode ; les boutons « Distribution » / « Mesures » changent de mode sans quitter l'élève.
+dans le même mode ; les boutons « Mesures » / « Distribution » changent de mode sans quitter l'élève.
 Si des saisies ne sont pas enregistrées, l'application demande confirmation avant de changer de fiche.
 
 **Distribution** : cocher les articles remis > saisir le n° de série du gilet > vérifier la date > faire signer
@@ -65,6 +65,26 @@ Contrôles faits par l'application : n° de série obligatoire pour un gilet, re
 
 Au retour sur le PC, ouvrir le tableur : tous les statuts, la synthèse et les commandes sont recalculés
 automatiquement (les valeurs calculées en mémoire sont volontairement retirées par l'application).
+
+## 4 bis. Travailler sur une clé USB (au choix)
+
+L'application peut tout ranger — **tableur, copies de sauvegarde, décharges PDF** — dans un dossier choisi par
+l'utilisateur, par exemple sur une clé USB-C / carte SD. Rien n'est alors écrit dans la mémoire du téléphone.
+
+1. Copier le tableur sur la clé depuis le PC, de préférence dans un dossier `Dotation` (clé formatée en exFAT ou FAT32).
+2. Brancher la clé au téléphone (USB-C / adaptateur OTG).
+3. Accueil > **Choisir un dossier de travail** : dans le sélecteur Android, choisir la clé dans le menu latéral,
+   ouvrir (ou créer) le dossier `Dotation`, puis **Utiliser ce dossier** > **Autoriser**.
+   (Certains téléphones refusent la racine de la clé : choisir alors un dossier, pas la clé elle-même.)
+4. Accueil > **Ouvrir un tableur du dossier de travail** > choisir le .xlsx. L'autorisation est mémorisée.
+
+Résultat dans le dossier de travail : `suivi_dotation.xlsx` (modifié en place), `sauvegardes/avant_AAAA-MM-JJ_HHMMSS.xlsx`,
+`jj-mm-aaaa/S1_NOM_Prenom_HHMM.pdf`. **Revenir à Téléchargements** rétablit le fonctionnement par défaut.
+
+Si la clé est retirée : l'écriture du tableur échoue (message, rien n'est perdu : le tableur est rechargé à la
+reconnexion) ; les PDF et sauvegardes sont, eux, rangés provisoirement dans Téléchargements avec un avertissement.
+La clé contient des données personnelles (noms, signatures) : la ranger comme un support sensible, ne pas la laisser
+sans surveillance.
 
 ## 5. Règles à respecter
 
